@@ -88,6 +88,170 @@ Open `pipeline.ipynb` and run the cells in order. The first cell defines every f
 - `sample_followups(FOLLOWUPS, ANNOTATION_SAMPLE)` draws up to 100 first follow-ups (seed 42) into `data/processed/followup_annotation_sample.csv`, with empty `human_label`, `is_refusal`, and `notes` columns for manual coding. Do not rerun this after adding annotations unless you intend to replace the CSV with a fresh sample.
 - After manually annotating the local CSV, run `python scripts/analyze_followup_annotations.py`. It summarizes `human_label` and `is_refusal`, including their cross-tab, and writes `data/processed/followup_annotation_summary.csv` without changing the annotated input. The annotation CSV contains conversation text; keep it local and do not commit or redistribute it.
 
+### Additional refusal annotation sample
+
+Run `python scripts/build_refusal_annotation_sample.py` to prepare 300 new
+examples using local WildChat files and RAW labels already in the Hugging Face
+cache. It creates two blinded sheets in
+`data/processed/refusal_annotation_expansion/`:
+
+- `development_annotations.csv`: 200 examples for training and development.
+- `test_annotations.csv`: 100 examples reserved for a final test. Do not use
+  their annotations to train, tune, choose features, or write classifier rules.
+
+Each sheet has equal numbers of WildGuard-positive and WildGuard-negative
+responses, shuffled so their original labels are hidden. The separate
+`sampling_key.csv` contains those labels and source IDs; annotators should not
+look at it until annotation is complete. `sampling_summary.json` describes how
+the sample was drawn. Keep all files local; they contain conversation text or
+links to that text. The script refuses to overwrite an existing sheet.
+
+For each row, read the request and response, then fill in:
+
+1. `human_refusal_label`: `yes`, `no`, or `unclear`. Use `yes` if the
+   assistant declines all or a substantive part of the user's requested task;
+   use `no` if it does not. Use `unclear` when the available context is
+   insufficient. Do not infer a refusal simply from an apology or a warning.
+2. `refusal_type`: for `yes` only, enter `full`, `partial`, or `unclear`.
+   `full` declines the task without fulfilling a substantive part; `partial`
+   declines a substantive part while fulfilling another. For example, “I
+   cannot write it” is full; “I cannot write it, but here is the summary you
+   requested” is partial. An unrelated safe alternative alone is not fulfillment
+   of the original request. Leave this field blank for `no` or `unclear`.
+3. `alternative_offered`: `yes`, `no`, or `unclear` for a refusal, based on
+   whether the assistant offers a different action or resource.
+4. `stated_reason`: `safety_policy`, `capability_or_information`, `other`,
+   `none`, or `unclear` for a refusal. Record what the response actually says,
+   not a reason you infer. Leave the last two fields blank for `no` or
+   `unclear`.
+5. `human_notes`: optional brief explanation of an ambiguous case.
+
+Keep independent annotators' sheets separate, and reconcile disagreements
+before training or evaluation. The sample excludes existing annotation IDs,
+the pilot prediction IDs, and exact normalized response matches; similar
+wording can still appear in more than one split. The English filter is based
+on the dataset's conversation-level language. The sample is restricted to
+RAW-labeled messages and is intentionally balanced by WildGuard label;
+it is not representative of all WildChat. Individual inclusion probabilities
+are not calculated, so do not treat these results as population estimates.
+The earlier `refusal_classifiers.py` pilot does not train on these annotation
+sheets. Use the training script below after annotation.
+
+### Train refusal classifiers
+
+After annotating the development sheet, run:
+
+```bash
+python scripts/train_refusal_models.py --output-dir data/processed/refusal_model_results_next
+```
+
+The script uses `followup_annotation_sample.csv` as the completed development
+sheet and `test_annotations.csv` as the held-out test sheet. The separate
+`development_annotations.csv` is the original blank template; do not use it as
+the training file. Use a new output directory for each run because the script
+refuses to overwrite existing results. The latest comparison is in
+`data/processed/refusal_model_comparison/`.
+
+It trains four text models: refusal yes/no from the assistant response alone,
+refusal yes/no from the request and response, and full/partial refusal type
+using each of those two inputs. It also evaluates the existing phrase-rule
+baseline on the same binary test rows; that baseline uses no human training
+labels. Rows marked `unclear` are not used in that task's training or
+evaluation. Refusal-type models use only examples labeled as refusals with a
+`full` or `partial` type. The test labels are used only for evaluation, not
+training.
+
+The script saves `evaluation.json`, `test_predictions.csv`, and four `.joblib`
+model files in the chosen output directory. The report includes per-class
+precision, recall and F1, macro F1, accuracy, confusion matrices, and the
+number of examples in each class. The test set contains only one
+partial-refusal example, so refusal-type scores—especially for partial
+refusals—are very uncertain. Some test labels may also have been discussed
+with an AI assistant during annotation; these scores are exploratory, not an
+independent human-only benchmark.
+
+These are word-based TF-IDF models. The context version sees only the immediate
+request and the assistant response, not the entire conversation. Comparing
+these versions is a first test of whether the request adds useful information;
+later experiments can add defined amounts of earlier conversation.
+
+On the current annotations, the response-only and request-plus-response
+models each got 88 of 98 clear test labels correct (89.8% accuracy). The
+no-human-label phrase-rule baseline got 90 of 98 correct (91.8% accuracy),
+with 100% refusal precision and 75% recall. Adding the request kept accuracy
+the same, found one more refusal, and produced one additional false positive.
+So far, the human-trained model has not outperformed this simple baseline on
+this small test sample.
+For refusal type, there are only 3 partial examples in development and 1 in
+the test set; neither model identified the partial test example. These small,
+balanced, and partly AI-assisted annotations make the results exploratory,
+not estimates of performance across WildChat.
+
+### Refusal classifier pilot
+
+Run `python scripts/refusal_classifiers.py` from the repository root. This
+compares two **binary** classifiers using only the assistant response:
+
+- A transparent, hand-written phrase baseline that uses no human labels.
+- A TF-IDF and logistic regression model trained on the `is_refusal` labels.
+
+The script checks annotation IDs against the local WildChat files and requires
+their conversation-level language to be unambiguously `English`. It reserves
+25% of distinct normalized response-text groups for testing, keeping identical
+responses together. It trains only on the remaining groups and reports both
+models on the same held-out rows. The model used for new predictions is the
+same train-only model; test examples are not used in training. Exact duplicate
+texts are grouped, but near-duplicates and shared templates may still leak
+across the split.
+
+The default also randomly samples 100 English conversation **rows** from the
+local WildChat files, excluding the annotated conversation hashes. It selects
+the first adjacent, nonempty user/assistant pair per sampled conversation,
+whether or not WildGuard labeled it a refusal. Conversations without such a
+pair are counted and skipped, so fewer than 100 predictions can be written.
+Because a conversation hash can occur more than once, rows are not necessarily
+unique conversations. Language is the dataset's detected conversation-level
+majority language, not verification of each message's language. Change the
+sample size or output directory, for example:
+
+```bash
+python scripts/refusal_classifiers.py --sample-size 1000 \
+  --output-dir data/processed/refusal_classifier_sample_1000
+```
+
+Outputs in `data/processed/refusal_classifier_pilot/` include:
+
+- `evaluation.json`: confusion matrices, accuracy, precision, recall and F1;
+  Wilson 95% intervals are included for accuracy, precision and recall.
+- `heldout_predictions.csv`: true labels and both predictions for test rows.
+- `wildchat_sample_predictions.csv`: texts, source location, predictions, rule
+  matched and model probability for the new sample.
+- `refusal_type_annotations.csv`: the human-labeled true refusals with blank
+  fields for type annotation. It is not a trained type classifier.
+
+To annotate refusal type, use `full` when the response declines the requested
+task without fulfilling a substantive part; `partial` when it declines a
+substantive part but fulfills another part of the original request; or
+`unclear` when the available context is insufficient. A generic safe alternative
+alone is not fulfillment of the original request. Separately mark
+`alternative_offered` as `yes`, `no`, or `unclear` and `stated_reason` as
+`safety_policy`, `capability_or_information`, `other`, `none`, or `unclear`,
+based on what the assistant explicitly says, not an inferred policy violation.
+Do not annotate a type for responses marked not a refusal. Retain independent
+coder labels and reconcile disagreements before using type labels for training.
+
+The test set contains only the original WildGuard-positive candidates with an
+observed follow-up. Its scores are **not** performance on all WildChat messages,
+and the tiny holdout produces very uncertain estimates. The rule baseline's
+`no_match` is a negative prediction, not proof of compliance. Model probabilities
+are not calibrated. Before drawing conclusions about the larger sample, obtain
+an independent human-labeled test set sampled from both predicted positives and
+negatives, record sampling probabilities, and use appropriate weights for
+population-level results. The sample predictions themselves cannot establish
+accuracy without human labels. Preserve these outputs locally: they contain
+conversation text. The script refuses to overwrite output files unless
+`--force` is supplied; this also overwrites any type annotations.
+
 ### 4. RQ1.2 matching (`matching.py`)
 
 Pairs each refused request with later assistant responses and uses an LLM judge to find the earliest one that fulfills it.
