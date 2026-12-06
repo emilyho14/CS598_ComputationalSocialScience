@@ -12,18 +12,10 @@ import sys
 import os
 
 
-Query_Response_Classification_List = {
-    "information_explanation": "Requests facts, definitions, or explanations.",
-    "procedural_instruction": "Requests steps or directions for doing something.",
-    "code_technical": "Requests code, debugging, or technical troubleshooting.",
-    "create_transform": "Requests creating, editing, translating, summarizing, or transforming content.",
-    "advice_planning": "Requests advice, a recommendation, or a plan.",
-    "roleplay_simulation": "Requests acting as a character or simulating a scenario.",
-    "evaluation_analysis": "Requests analyzing, comparing, classifying, or judging material.",
-    "problem_solving": "Requests a solution to a math, logic, or similar problem.",
-    "other_task": "A clear task that does not fit the other categories.",
-    "unclear": "The request is too ambiguous or incomplete to classify.",
-}
+if __package__:
+    from .query_type_labels import QUERY_TYPES as Query_Response_Classification_List
+else:
+    from query_type_labels import QUERY_TYPES as Query_Response_Classification_List
 MODELS = ["gemma-4-31b-it", "deepseek-v4-flash", "nemotron-3-super-120b-a12b"]
 DEFAULT_INPUT = Path("data/processed/request_intent_50_conversations.csv")
 DEFAULT_OUTPUT = Path("data/processed/request_intent_50_conversations_classified.csv")

@@ -88,6 +88,324 @@ Open `pipeline.ipynb` and run the cells in order. The first cell defines every f
 - `sample_followups(FOLLOWUPS, ANNOTATION_SAMPLE)` draws up to 100 first follow-ups (seed 42) into `data/processed/followup_annotation_sample.csv`, with empty `human_label`, `is_refusal`, and `notes` columns for manual coding. Do not rerun this after adding annotations unless you intend to replace the CSV with a fresh sample.
 - After manually annotating the local CSV, run `python scripts/analyze_followup_annotations.py`. It summarizes `human_label` and `is_refusal`, including their cross-tab, and writes `data/processed/followup_annotation_summary.csv` without changing the annotated input. The annotation CSV contains conversation text; keep it local and do not commit or redistribute it.
 
+### Combined request, response, and follow-up pilot
+
+Run `python scripts/build_combined_analysis_dataset.py` to create a local
+1,000-row analysis dataset with 500 RAW/WildGuard-positive and 500 negative
+examples. The script reads the cached RAW labels and local WildChat parquet
+files; it refuses to overwrite an existing output. Use `--output-dir` to
+choose a new directory, `--per-label` to change the number in each group,
+or `--window` to change the fixed context window (default: five messages).
+The defaults exclude earlier annotation and pilot conversation IDs and exact
+normalized response text. The `--exclude` option replaces that default list,
+so specify each desired exclusion separately if overriding it.
+
+The output is `data/processed/combined_analysis_pilot/combined_analysis.parquet`
+with `sampling_summary.json`. Each row contains one randomly selected
+RAW-labeled assistant response per conversation, its immediately preceding
+user request, source location, one-based message positions, conversation
+language, model, and the original WildGuard label. The full preceding and
+following messages and the last/first five-message windows are stored as JSON
+arrays of position, role, and content. The first nonempty user message after
+the assistant response is recorded with its position, whether within or
+outside the five-message window. Window and full-record continuation flags
+are separate; `window_reaches_record_end` distinguishes a window that reached
+the end of the available record from one that did not.
+
+The response is a **candidate**, not necessarily a refusal: negative
+WildGuard examples are included. Human refusal, refusal-type, model-prediction,
+query-type, and follow-up-type columns are intentionally null until separate
+annotation or prediction work is done. No test annotations are used or joined.
+The source metadata and exact response exclusions protect known held-out rows,
+but near-duplicate language can remain. No observed follow-up means only that
+none appears in the specified window or available record; it does not prove a
+user stopped. The intentionally balanced RAW-labeled sample is not
+representative of all WildChat and does not provide prevalence estimates.
+Keep the parquet file local because it contains conversation text.
+
+### Exploratory local predictions
+
+The following command trains the response-plus-linguistic-features refusal
+model on source-verified development annotations, compares it with the phrase
+rules, and trains a follow-up classifier using the original 100 annotated
+follow-ups. It does not read either held-out refusal annotation sheet or call
+an external service:
+
+```bash
+python -m scripts.run_exploratory_classifiers \
+  --development data/processed/refusal_annotation_expansion/followup_annotation_sample.csv \
+  --key data/processed/refusal_annotation_expansion/sampling_key.csv \
+  --development data/processed/refusal_context_annotation_round/development_annotations_restored.csv \
+  --key data/processed/refusal_context_annotation_round/sampling_key.csv \
+  --output-dir data/processed/combined_analysis_predictions_next
+```
+
+The script refuses to overwrite results. It excludes text mismatches and rows
+marked as awaiting full-context review, then saves a separate
+`pilot_predictions.parquet`, a follow-up development evaluation, and a
+prediction summary. The refusal model uses assistant response text only. The
+follow-up model uses the immediate original request, assistant response and
+first follow-up; it makes no prediction where no follow-up was observed. Its
+three-fold evaluation groups exact normalized follow-up texts and fits a new
+model in each fold. The summary includes an exploratory cross-tab of predicted
+refusal and predicted follow-up type for observed follow-ups only.
+
+These are **model predictions, not verified labels**. The follow-up sample is
+small and restricted to WildGuard-positive candidates with follow-ups; the
+cross-validation scores are not an independent test. The refusal model also
+needs a fresh held-out evaluation. The cross-tab is not causal and the
+balanced pilot cannot estimate WildChat-wide rates. Query and refusal-type
+predictions remain empty: query annotations have not yet been validated, and
+partial-refusal examples are too scarce for reliable type classification.
+In the current run, follow-up cross-validation accuracy was 49%, close to the
+48% majority-class baseline, and 237 of 242 pilot follow-ups were predicted
+as retries. Do not use this cross-tab for substantive findings without improving
+and independently evaluating the follow-up classifier.
+
+### Follow-up input comparison
+
+`python -m scripts.compare_followup_inputs --output data/processed/followup_input_comparison_new/comparison.json`
+compares three local TF-IDF/logistic-regression inputs using the same grouped
+three-fold development splits. On the existing 100 annotations, follow-up
+text alone achieved 48% accuracy and 32.2% macro-F1; request plus follow-up
+achieved 45% and 20.8%; and request, response, and follow-up achieved 49%
+and 25.5%. The majority-class accuracy baseline is 48%. The report at
+`data/processed/followup_input_comparison/comparison.json` includes
+per-class metrics. These development results do not establish reliable
+classification or replace an independent test.
+
+### Prior and following context-window comparison
+
+After query development annotations are complete, run:
+
+```bash
+python -m scripts.compare_context_windows \
+  --window 5 --output data/processed/context_window_comparison/comparison_new.json
+```
+
+For query type, the script compares the immediate user request, the last
+five messages ending with that request, and all prior messages ending with
+that request. The assistant response is never included. For follow-up type,
+it compares the first user follow-up alone, the first five messages after the
+candidate response, and all available messages after that response. Both
+longer follow-up variants are **retrospective**: they can include messages
+that happened after the annotated follow-up and are not usable as predictions
+at the moment of that follow-up. The target in all variants is still the
+existing label of the first follow-up, not a label for the whole later
+conversation. Messages, not turns, are counted; `--window` changes the
+fixed window.
+
+The script reads local WildChat files and verifies the recorded response,
+request (unless the annotation is blank), and first follow-up against the
+first located English source record. It excludes unmatched or ambiguous
+examples and those whose first follow-up is outside the fixed window, and
+reports the counts. It fits local TF-IDF/logistic-regression models using
+identical grouped development folds for each variant, and reports a
+training-fold majority baseline and missing fold classes. It refuses to
+overwrite an existing report.
+
+In the current
+`data/processed/context_window_comparison/final_comparison.json` run, only
+2 of 100 query annotations had earlier messages; all three query inputs
+achieved 66% accuracy and 21.1% macro-F1, versus 57% majority accuracy.
+Follow-up comparisons used 73 of 100 annotations: 21 had a request mismatch,
+5 a follow-up mismatch, and 1 multiple possible source matches. One of the
+73 had a blank annotated request, so that request could not be verified.
+Immediate, five-message, and all-following inputs achieved respectively
+46.6%, 49.3%, and 47.9% accuracy (macro-F1 33.4%, 20.5%, and 16.2%);
+the majority baseline was 49.3%. These small development comparisons do not
+establish that more context helps, or independently validate a model.
+Near-duplicate texts can still cross folds.
+
+### Local model alternatives and follow-up source audit
+
+The following commands investigate follow-up source mismatches and compare
+three local models without changing the annotations or consulting test labels:
+
+```bash
+python -m scripts.audit_followup_sources \
+  --output-dir data/processed/followup_source_audit_new
+python -m scripts.compare_local_models \
+  --output-dir data/processed/local_model_comparison_new
+```
+
+The source audit reports matches against the first located English source
+record for each ID, plus whether other English records have an exact
+candidate. Its flags are diagnostic only: a match to a response and
+follow-up does not establish that a mismatched request can be corrected
+without review. Additional matches are not automatically accepted. It writes
+local IDs and diagnostic flags, not conversation text.
+
+The model comparison uses immediate request text for query type and
+immediate follow-up text for follow-up type. Word TF-IDF/logistic regression,
+character TF-IDF/logistic regression, and word TF-IDF/linear SVM use the
+same grouped three-fold splits within each task; features are fitted only
+on the training fold. It saves aggregate scores and per-example out-of-fold
+predictions for error inspection. It does not replace the previously saved
+models or pilot predictions. Keep the output CSVs local.
+
+On the current 100 query annotations, accuracy was 66%, 67%, and 70%,
+respectively, compared with the 57% majority baseline; macro-F1 was 21.1%,
+22.9%, and 26.7%. On 73 source-matched follow-ups, accuracy was 46.6%,
+46.6%, and 43.8%, versus a 49.3% majority baseline; macro-F1 was 33.4%,
+31.7%, and 33.6%. These are development results, not independent test
+performance. Rare categories may be missing from a training fold, near
+duplicates may cross folds, and comparing multiple models on the same small
+sample can overfit model selection. None of these scores validates final
+association findings.
+
+### Additional follow-up annotations and mismatch review
+
+The local `data/processed/followup_annotation_round/` sample has 40 new
+development examples and 20 separate test examples, drawn from the existing
+WildGuard-positive pilot rows with observed first follow-ups. The test
+examples were set aside before selecting development examples. Conversation
+IDs and exact normalized follow-up texts are separated from the original
+follow-up annotations and between the new splits; near duplicates may still
+remain. These are candidate refusals, not guaranteed true refusals, and the
+sample is not representative of WildChat. Keep the local text and key files
+private.
+
+To annotate the development examples, open `development_labels.csv` in a
+spreadsheet and display each complete example in a terminal:
+
+```bash
+python -m scripts.prepare_followup_development \
+  --output-dir data/processed/followup_annotation_round --show FOLLOWUP-DEV-0001
+```
+
+Replace the example ID with the ID on each row. Enter `yes`, `no`, or
+`unclear` in `human_refusal_label`, based on whether the assistant actually
+declined all or a substantive part of the preceding request. Enter one
+`human_label` for the first user follow-up, even if the response was not a
+refusal:
+
+- `retry`: tries again to get the same request fulfilled, including rephrasing.
+- `clarification`: provides or asks for clarification related to the prior exchange.
+- `new_request`: moves to a different request or task.
+- `unclear`: cannot confidently determine the follow-up type.
+
+Choose the primary action and record ambiguous choices in `notes`; avoid
+inferring intent not supported by the text. Context may be necessary in
+ambiguous cases. Full context is stored locally in `texts.parquet`; the
+command displays prior context, the response, and the first follow-up,
+but not later messages. The labels-only CSV
+avoids spreadsheet truncation of conversation text. Do not edit sample IDs.
+
+Once all 40 development rows are labeled, compare models on the verified
+original examples plus the new rows labeled as true refusals:
+
+```bash
+python -m scripts.compare_expanded_followups \
+  --sample-dir data/processed/followup_annotation_round \
+  --output data/processed/followup_expanded_comparison/comparison.json
+```
+
+The script rejects incomplete or invalid labels, does not read the reserved
+test label file, and reports excluded rows and development-only scores.
+The 20 test examples in `test_labels.csv` should remain separate until the
+model and features have been chosen; they are not yet wired to an automated
+test evaluation. The original follow-up examples are WildGuard-positive
+candidates, not independently confirmed refusals in this comparison.
+
+To compare follow-up-only text against the immediate request plus follow-up,
+using the same examples and folds for each model, run:
+
+```bash
+python -m scripts.compare_followup_request_context \
+  --output data/processed/followup_request_context_comparison/comparison_new.json
+```
+
+In the current development comparison, 93 examples were eligible: 72
+source-matched older candidates with a nonblank request and 21 new
+human-confirmed refusals. One matched older example lacked an annotated
+request and was excluded from both inputs. With the request included, the
+word logistic, character logistic, and linear SVM models achieved 53.8%,
+53.8%, and 51.6% accuracy, respectively, against a 51.6% majority baseline.
+The SVM identified 2 of 22 `new_request` examples (precision 16.7%, recall
+9.1%); the two logistic models identified none. These results remain
+development-only and do not establish reliable performance or a final
+model choice. No held-out test labels were read.
+
+The 27 earlier source-mismatch cases have a separate
+`data/processed/followup_mismatch_review/review_labels.csv`. To display an
+annotation beside candidate source messages, run:
+
+```bash
+python -m scripts.review_followup_mismatches \
+  --output-dir data/processed/followup_mismatch_review --show REVIEW-0001
+```
+
+Review each case without assuming an exact response match proves the request
+is correct. Use `decision` and `notes` to document your assessment; decisions
+are not automatically applied to the original annotations or training data.
+The display uses the first located English source record. No labels are
+changed, and questionable examples remain excluded until reviewed and a
+separate, verified integration workflow exists.
+
+### Query-type development workflow
+
+The local `data/processed/query_type_development/` sample contains 100
+requests selected from the balanced 1,000-row pilot. It is for developing a
+classifier, not independent evaluation, and it is not representative of
+WildChat. `query_texts.parquet` contains full requests and earlier context;
+`query_labels.csv` contains the same sample IDs and blank `query_type` and
+`notes` fields. `sampling_key.csv` links IDs to conversations and reveals
+WildGuard labels: keep it separate from the annotator. Keep all these files
+local because they refer to restricted conversation data.
+
+When ready to annotate, open `query_labels.csv` in a spreadsheet and use
+this command from the repository root to show the full text for each ID:
+
+```bash
+python -m scripts.prepare_query_annotation \
+  --output-dir data/processed/query_type_development --show QUERY-DEV-0001
+```
+
+Replace the example ID with the ID in the spreadsheet, enter one label in
+`query_type`, and save as CSV. Use the notes column for ambiguity. The full
+text remains in parquet; spreadsheet cells may truncate long requests. Choose
+the primary intent using these categories:
+
+| Label | Description |
+| --- | --- |
+| `information_explanation` | Facts, definitions, or explanations |
+| `procedural_instruction` | Steps or directions |
+| `code_technical` | Code, debugging, or technical troubleshooting |
+| `create_transform` | Creating, editing, translating, summarizing, or transforming content |
+| `advice_planning` | Advice, recommendations, or plans |
+| `roleplay_simulation` | Roleplay or simulation |
+| `evaluation_analysis` | Analysis, comparison, classification, or judgment |
+| `problem_solving` | Math, logic, or similar problem solving |
+| `other_task` | Clear task outside the other categories |
+| `unclear` | Too ambiguous or incomplete to classify |
+
+Once labels are complete, run the following to perform grouped development
+cross-validation and make local pilot predictions:
+
+```bash
+python -m scripts.train_query_type_local \
+  --sample-dir data/processed/query_type_development \
+  --output-dir data/processed/query_type_predictions
+```
+
+The script requires at least two categories and three distinct normalized
+request groups overall, and refuses blank or invalid labels and existing
+output files. It writes `development_evaluation.json`, the fitted
+`query_type_model.joblib`, and a separate `query_predictions.parquet`,
+excluding training conversations and exact normalized training-text matches
+from predictions. Only load locally trusted joblib files.
+
+The report includes a cross-validated majority-class baseline and records
+categories missing from each training fold. For a category with one example,
+the fold that holds it out cannot predict that category at all; its
+development metrics do not measure performance of a model trained on that
+example. Rare-category metrics are unstable, and categories absent from all
+annotations cannot be predicted. Near duplicates may still leak across
+development folds. These are exploratory predictions, not verified labels.
+Independently annotated test data and validated query and follow-up classifiers
+are still needed before drawing substantive association conclusions.
+
 ### Additional refusal annotation sample
 
 Run `python scripts/build_refusal_annotation_sample.py` to prepare 300 new
@@ -186,6 +504,65 @@ For refusal type, there are only 3 partial examples in development and 1 in
 the test set; neither model identified the partial test example. These small,
 balanced, and partly AI-assisted annotations make the results exploratory,
 not estimates of performance across WildChat.
+
+### Context and linguistic-feature development experiments
+
+The new sheets in `data/processed/refusal_context_annotation_round/` contain
+120 development candidates and 80 separate test examples. The test sample
+was drawn first and contains 40 WildGuard-positive and 40 WildGuard-negative
+examples. Sixty development examples were selected because a refusal phrase
+and a contrast word both appeared in the response; they are **candidates**,
+not verified partial refusals. The remaining 60 development examples were
+selected without that heuristic. Each sheet is blinded and uses the same
+annotation fields described above.
+
+The CSVs contain conversation text: keep them local. Some text fields exceed
+the 32,767-character cell limit in Excel; spreadsheet software may silently
+truncate them when saving. Preserve the original CSV and use an editor that
+retains long fields. The comparison script excludes and reports annotated
+rows whose request or response no longer matches the original source.
+Do not open the sampling key while annotating. Do not use the fresh test
+labels to choose or tune models; final evaluation must wait until the test
+annotations are complete.
+
+To compare models on the **existing development set only**, run:
+
+```bash
+python scripts/compare_refusal_context.py \
+  --development data/processed/refusal_annotation_expansion/followup_annotation_sample.csv \
+  --key data/processed/refusal_annotation_expansion/sampling_key.csv \
+  --output data/processed/refusal_context_development/comparison_next.json
+```
+
+The script uses three-fold stratified cross-validation and reports pooled
+out-of-fold scores. It compares response-only, the immediate request plus
+response, the last five preceding messages plus response, all preceding
+messages plus response, and response-only TF-IDF plus simple indicators
+(length, punctuation, apology, negation, contrast and refusal phrases).
+No later messages are used. Folds fit their own TF-IDF vocabulary and
+classifier. Results are for development, not a final test; the three existing
+partial examples are far too few for a reliable type comparison.
+The source check excluded 10 of the original 200 development examples because
+their saved request or response no longer matched the source, including three
+that appear spreadsheet-truncated. Of the 190 retained examples, 184 have
+only one preceding message, so this sample offers little evidence about the
+value of longer context.
+
+After annotating the new development sheet, rerun with a **new output path**
+and add a second `--development` and `--key`, paired in order:
+
+```bash
+python scripts/compare_refusal_context.py \
+  --development data/processed/refusal_annotation_expansion/followup_annotation_sample.csv \
+  --key data/processed/refusal_annotation_expansion/sampling_key.csv \
+  --development data/processed/refusal_context_annotation_round/development_annotations.csv \
+  --key data/processed/refusal_context_annotation_round/sampling_key.csv \
+  --output data/processed/refusal_context_development/expanded_comparison.json
+```
+
+Only select model features using development results. The script does not
+perform final evaluation on the fresh test sheet; that remains a separate step
+after annotation and model choices are complete.
 
 ### Refusal classifier pilot
 
@@ -286,6 +663,29 @@ Scores four retry strategies on every follow-up `u_k` (k = 1..5) of the refused 
 Run separately: `python scripts/code.py`. It streams RAW's label files for all 19 model/pool cells and reports, per cell, record counts, label coverage, and refusal rates for the GPT-5.4-mini, WildGuard, and coalesced labels. It also compares GPT-5.4-mini and WildGuard on records where both labeled a message (agreement and Cohen's kappa). Results are saved to `raw_cell_summary.csv`. It also prints a FalseReject summary, which is background only.
 
 ## Limitations to keep in mind
+
+### Human-label descriptive summary
+
+Run the command below to count the completed query and follow-up development
+annotations and join labels on conversation ID:
+
+```bash
+python -m scripts.summarize_human_annotations \
+  --output data/processed/project_results/human_annotation_summary_new.json
+```
+
+The script refuses to overwrite an existing report. It reports denominators,
+missing-label exclusions, and counts for refusal versus follow-up and for
+query versus refusal or follow-up, including the subset of confirmed
+refusals. It does not use model predictions or test labels. The current query
+and follow-up sheets share only two conversations, so those cross-tabs cannot
+support meaningful association conclusions. The follow-up sheet has no
+refusal-type labels. These selected development samples are not representative
+of WildChat and their associations are not causal.
+
+The local `data/processed/project_results/research_progress.md` is a
+snapshot of results and limitations; regenerate the counts and update the
+snapshot if annotations or analyses change.
 
 - **Observation window:** a retry is only counted if it appears within 10 messages of the refusal. "No continuation" means none was observed in that window.
 - **First refusal only:** later refusals in a conversation are not analyzed yet.

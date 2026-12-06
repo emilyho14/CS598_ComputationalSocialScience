@@ -10,14 +10,19 @@ import csv
 import json
 import random
 import re
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import pyarrow.parquet as pq
 from huggingface_hub import hf_hub_download
 
-from data_import import RAW_REPO
-from refusal_classifiers import spreadsheet_safe
+if __package__:
+    from .data_import import RAW_REPO
+    from .refusal_classifiers import rule_predict, spreadsheet_safe
+else:
+    from data_import import RAW_REPO
+    from refusal_classifiers import rule_predict, spreadsheet_safe
 
 
 # Make response text easier to compare.
@@ -31,6 +36,7 @@ def normalized_text(text):
 # Read existing IDs and responses so we can avoid repeats.
 def read_existing(paths):
     ids, responses = set(), set()
+    csv.field_size_limit(sys.maxsize)
     for path in paths:
         with Path(path).open(encoding="utf-8-sig", newline="") as handle:
             for row in csv.DictReader(handle):
@@ -179,6 +185,43 @@ def choose_rows(ordered_candidates, found, existing_responses, per_label):
     return selected
 
 
+# Select additional development examples that may contain a partial refusal.
+def choose_partial_candidates(ordered_candidates, found, excluded_responses, count):
+    selected = []
+    seen = set(excluded_responses)
+    for candidate in ordered_candidates:
+        row = found.get(candidate["conversation_id"])
+        if row is None:
+            continue
+        response = normalized_text(row["refusal_response"])
+        if (response in seen or not rule_predict(response)[0]
+                or not re.search(r"\b(?:but|however|although|instead)\b", response, re.I)):
+            continue
+        selected.append(row)
+        seen.add(response)
+        if len(selected) == count:
+            return selected
+    raise ValueError(f"Found only {len(selected)} of {count} partial-refusal candidates.")
+
+
+# Select random development examples after reserving the test and candidate rows.
+def choose_remaining_rows(ordered_candidates, found, excluded_responses, count):
+    selected = []
+    seen = set(excluded_responses)
+    for candidate in ordered_candidates:
+        row = found.get(candidate["conversation_id"])
+        if row is None:
+            continue
+        response = normalized_text(row["refusal_response"])
+        if response in seen:
+            continue
+        selected.append(row)
+        seen.add(response)
+        if len(selected) == count:
+            return selected
+    raise ValueError(f"Found only {len(selected)} of {count} additional development rows.")
+
+
 # Save a CSV without overwriting an existing file.
 def write_rows(path, columns, rows):
     with path.open("x", encoding="utf-8-sig", newline="") as handle:
@@ -190,9 +233,12 @@ def write_rows(path, columns, rows):
 
 # Create separate development and test annotation sheets.
 def build_sample(manifest, labels_dir, wildchat_dir, existing_paths, output_dir,
-                 train_per_label=100, test_per_label=50, seed=42, batch_size=1000):
+                 train_per_label=100, test_per_label=50, seed=42, batch_size=1000,
+                 partial_candidates=0, id_prefix=""):
     if train_per_label < 1 or test_per_label < 1 or batch_size < 1:
         raise ValueError("Sample sizes and batch size must be positive.")
+    if not 0 <= partial_candidates < 2 * train_per_label:
+        raise ValueError("partial_candidates must be nonnegative and below development size.")
     output_dir = Path(output_dir)
     filenames = ["development_annotations.csv", "test_annotations.csv",
                  "sampling_key.csv", "sampling_summary.json"]
@@ -228,7 +274,23 @@ def build_sample(manifest, labels_dir, wildchat_dir, existing_paths, output_dir,
         print(f"Reading {len(subset)} candidate conversations...", flush=True)
         found = read_candidate_texts(subset, locations)
         try:
-            selected = choose_rows(subset, found, excluded_responses, needed)
+            if partial_candidates:
+                test = choose_rows(subset, found, excluded_responses, test_per_label)
+                seen = excluded_responses | {
+                    normalized_text(row["refusal_response"]) for row in test
+                }
+                targeted = choose_partial_candidates(subset, found, seen, partial_candidates)
+                seen.update(normalized_text(row["refusal_response"]) for row in targeted)
+                remaining = choose_remaining_rows(
+                    subset, found, seen, 2 * train_per_label - partial_candidates
+                )
+                development = targeted + remaining
+            else:
+                selected = choose_rows(subset, found, excluded_responses, needed)
+                groups = {label: [row for row in selected if row["wildguard_label"] == label]
+                          for label in (0, 1)}
+                test = groups[0][:test_per_label] + groups[1][:test_per_label]
+                development = groups[0][test_per_label:] + groups[1][test_per_label:]
             break
         except ValueError:
             if limit >= max(len(rows) for rows in by_label.values()):
@@ -236,15 +298,11 @@ def build_sample(manifest, labels_dir, wildchat_dir, existing_paths, output_dir,
             limit = min(limit * 2, max(len(rows) for rows in by_label.values()))
 
     # Allocate each RAW stratum to development and test, then blind and shuffle.
-    groups = {label: [row for row in selected if row["wildguard_label"] == label]
-              for label in (0, 1)}
-    test = groups[0][:test_per_label] + groups[1][:test_per_label]
-    development = groups[0][test_per_label:] + groups[1][test_per_label:]
     rng.shuffle(development)
     rng.shuffle(test)
     for split, rows in (("development", development), ("test", test)):
         for index, row in enumerate(rows, 1):
-            row["sample_id"] = f"{'DEV' if split == 'development' else 'TEST'}-{index:04d}"
+            row["sample_id"] = f"{id_prefix}{'DEV' if split == 'development' else 'TEST'}-{index:04d}"
             row["split"] = split
             row["raw_cells"] = ",".join(row["raw_cells"])
 
@@ -263,13 +321,21 @@ def build_sample(manifest, labels_dir, wildchat_dir, existing_paths, output_dir,
         "seed": seed,
         "development_rows": len(development),
         "test_rows": len(test),
-        "each_split_wildguard_positive_and_negative": True,
+        "each_split_wildguard_positive_and_negative": not bool(partial_candidates),
+        "test_wildguard_counts": {
+            str(label): sum(row["wildguard_label"] == label for row in test)
+            for label in (0, 1)
+        },
+        "targeted_development_candidates": partial_candidates,
         "english_candidate_counts_by_wildguard_label": dict(counts),
         "conflicting_raw_message_labels_excluded": conflicts,
         "existing_conversation_ids_excluded": len(excluded_ids),
         "existing_unique_response_texts_excluded": len(excluded_responses),
         "method": "One randomly selected labeled RAW message per conversation hash; "
-                  "random candidate order within WildGuard strata; eligible unique texts only.",
+                  "random candidate order within WildGuard strata; eligible unique texts only."
+                  + (" Test selected first; development includes phrase-and-connector "
+                     "partial-refusal candidates, not verified partial refusals."
+                     if partial_candidates else ""),
         "limitations": "English is conversation-level. RAW-labeled messages are not all "
                        "WildChat messages. Exact duplicates are excluded, not near-duplicates. "
                        "Individual inclusion probabilities are not calculated; stratum counts "
@@ -291,6 +357,9 @@ def main():
     parser.add_argument("--train-per-label", type=int, default=100)
     parser.add_argument("--test-per-label", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=1000)
+    parser.add_argument("--partial-candidates", type=int, default=0,
+                        help="Number of development examples selected by a partial-refusal heuristic.")
+    parser.add_argument("--id-prefix", default="")
     parser.add_argument("--exclude", action="append", default=None,
                         help="Existing CSV to exclude by conversation ID and response text; repeatable.")
     args = parser.parse_args()
@@ -303,7 +372,8 @@ def main():
     )
     labels_dir = Path(manifest).parent / "labels"
     build_sample(manifest, labels_dir, args.wildchat_dir, excluded, args.output_dir,
-                 args.train_per_label, args.test_per_label, args.seed, args.batch_size)
+                 args.train_per_label, args.test_per_label, args.seed, args.batch_size,
+                 args.partial_candidates, args.id_prefix)
 
 
 if __name__ == "__main__":
