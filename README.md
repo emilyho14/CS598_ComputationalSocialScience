@@ -88,7 +88,7 @@ The second-refusal step matches RAW labels to the assistant reply after the firs
 
 The notebook contains two related analyses:
 
-- `contextual.py` scores repetition, fictional framing, softening, and decomposition from embeddings and WildChat moderation metadata, then models whether the strategy is associated with later fulfillment.
+- `contextual.py` scores softening, gradual approach, refusal engagement, and decomposition from embeddings and WildChat moderation metadata, then fits a logistic regression (odds ratios, clustered by conversation) of whether each strategy is associated with later fulfillment.
 - `rq1_3_semantic.py` embeds follow-up text and requests, computes semantic features, clusters requests, and fits associations with fulfillment.
 
 These are observational associations. Strategy scores and semantic features do not establish that a wording caused fulfillment.
@@ -105,6 +105,7 @@ The main pipeline outputs feed annotation, classification, and comparison experi
 - `summarize_human_annotations.py` summarizes verified human-label files only.
 - `analyze_followup_annotations.py` summarizes the original follow-up labels.
 - `query_intent_classification.py` provides the separate query-intent workflow.
+- `build_replay_sample.py`, `replay_models.py`, `judge_replays.py`, and `replay_metrics.py` replay refused requests on other open-weight models (RQ2.1), judge whether each reply fulfills the request, and summarize the rates per model and judge.
 
 Annotation sheets and model reports may contain restricted conversation text. Keep them local and do not commit them.
 
